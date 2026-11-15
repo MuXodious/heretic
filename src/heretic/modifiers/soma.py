@@ -53,7 +53,6 @@ class SOMCalculator:
         iterations: int,
         lr: float,
         sigma: float,
-        seed: int | None = None,
     ) -> None:
         """
         Initializes the SOM calculator with training parameters.
@@ -71,7 +70,6 @@ class SOMCalculator:
         self.lr = lr
         self.sigma = sigma
         self.som: MiniSom | None = None
-        self.seed = seed
 
     def fit(self, data: np.ndarray) -> None:
         """
@@ -93,7 +91,7 @@ class SOMCalculator:
             n_features,
             sigma=self.sigma,
             learning_rate=self.lr,
-            random_seed=self.seed,  # For reproducibility
+            random_seed=0,  # For reproducibility
             activation_distance="euclidean",
             topology="hexagonal",
         )
@@ -120,12 +118,15 @@ class SOMCalculator:
         if self.som is None:
             raise RuntimeError("SOM has not been trained yet. Call `fit()` first.")
 
+        # self.som.get_weights() has shape (som_x, som_y, n_features)
+        weights = self.som.get_weights()
+
         winners = np.array(
             [
                 self.som.winner(x)
-                for x in self.som._weights.reshape(
+                for x in weights.reshape(
                     -1,
-                    self.som._weights.shape[2],
+                    weights.shape[2],
                 )
             ]
         )
@@ -142,10 +143,7 @@ class SOMCalculator:
         top_k_coords = [coord for coord, _ in sorted_neurons]
 
         # Fetch the weights for these top-k neurons
-        # self.som.get_weights() has shape (som_x, som_y, n_features)
-        top_k_weights = np.array(
-            [self.som.get_weights()[i, j] for i, j in top_k_coords]
-        )
+        top_k_weights = np.array([weights[i, j] for i, j in top_k_coords])
 
         return top_k_weights
 
@@ -435,13 +433,21 @@ class SOMA(Modifier[Parameters]):
         rank `full_normalization_lora_rank`, and without renormalization
         the per-direction deltas are rank 1 each).
 
-        An explicitly set `full_normalization_lora_rank` takes precedence
-        over the `som_k` bound, which only applies to the built-in default.
+        A `full_normalization_lora_rank` that differs from the built-in
+        default takes precedence over the `som_k` bound, which only applies
+        to the built-in default. (The usual `model_fields_set` probe cannot
+        be used here: `write_settings_to_config()` materializes all defaults
+        into the saved settings, so after a checkpoint resume or
+        reproduction an unset field would be read as user-set.)
         """
         if self.settings.row_normalization == RowNormalization.FULL:
             rank = self.settings.full_normalization_lora_rank
             # The user's explicit choice takes precedence over the som_k bound.
-            if "full_normalization_lora_rank" not in self.settings.model_fields_set:
+            # A value equal to the built-in default is treated as unset,
+            # because "explicitly set" does not survive the settings
+            # serialization round-trip (see the docstring).
+            default = Settings.model_fields["full_normalization_lora_rank"].default
+            if rank == default:
                 rank = max(rank, self.settings.som_k)
             return rank
         # Rank 1 is sufficient per direction without renormalization;
@@ -473,6 +479,11 @@ class SOMA(Modifier[Parameters]):
             good_prompts,
             winsorization_quantile=self.settings.winsorization_quantile,
         )
+        # Residual index 0 is the direction for the embeddings: heretic only
+        # modifies the attn.o_proj / mlp.down_proj layer modules, so drop it
+        # from both the good and bad residuals. The remaining rows align 1:1
+        # with the transformer layers.
+        good_means = good_means[1:, :]
 
         # The SOM is trained on the distribution of per-prompt residuals,
         # not just their mean, so obtain the raw residuals.
@@ -481,6 +492,7 @@ class SOMA(Modifier[Parameters]):
             bad_prompts,
             winsorization_quantile=self.settings.winsorization_quantile,
         )
+        bad_residuals = bad_residuals[:, 1:, :]
         bad_means = self.obtain_som_means(bad_residuals)
         # We don't need the residuals after obtaining the SOM means.
         del bad_residuals
@@ -534,7 +546,6 @@ class SOMA(Modifier[Parameters]):
                 iterations=self.settings.som_iterations,
                 lr=self.settings.som_lr,
                 sigma=self.settings.som_sigma,
-                seed=self.heretic_settings.seed,
             )
             som_calc.fit(layer_residuals)
 
@@ -666,7 +677,7 @@ class SOMA(Modifier[Parameters]):
             # A specific (possibly fractional) layer position was requested:
             # interpolate between the two adjacent layers, per direction, and
             # use the same blended set of directions for all layers.
-            weight, index = math.modf(parameters.direction_index + 1)
+            weight, index = math.modf(parameters.direction_index)
             # Clamp index to be within the valid range [0, n_layers - 1]
             idx1 = int(index)
             idx2 = min(idx1 + 1, refusal_directions.shape[0] - 1)
@@ -724,7 +735,8 @@ class SOMA(Modifier[Parameters]):
                 if parameters.direction_index is None:
                     # The index must be shifted by 1 because the first element
                     # of residual_directions is the direction for the embeddings.
-                    current_layer_directions = layer_refusal_directions[layer_index + 1]
+                    # The embeddings row was dropped in init().
+                    current_layer_directions = layer_refusal_directions[layer_index]
                 else:
                     current_layer_directions = layer_refusal_directions
 
