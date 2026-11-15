@@ -148,6 +148,51 @@ class ObtainSomMeansTests(unittest.TestCase):
         self.assertEqual(means.shape, (2, 6, 5))
 
 
+class InitTests(unittest.TestCase):
+    # Regression test for the embeddings row: init() must drop residual index 0
+    # (the embedding stream) from both the good and the bad residuals. Heretic
+    # only modifies the transformer layer modules, so the direction rows must
+    # align 1:1 with the transformer layers. If the good and bad residuals are
+    # not sliced consistently, compute_refusal_directions raises a shape
+    # mismatch.
+    def test_init_drops_embeddings_row(self) -> None:
+        n_layers = 3  # Transformer layers.
+        hidden = 4
+        rng = torch.Generator().manual_seed(0)
+        good_means = torch.randn(n_layers + 1, hidden, generator=rng)
+        bad_residuals = torch.randn(10, n_layers + 1, hidden, generator=rng)
+
+        model = SimpleNamespace(
+            get_residuals_mean=lambda prompts, winsorization_quantile=1.0: good_means,
+            get_residuals_batched=lambda prompts, winsorization_quantile=1.0: (
+                bad_residuals
+            ),
+            apply_lora=lambda rank: None,
+        )
+        ctx = cast(
+            Context,
+            SimpleNamespace(
+                get_model=lambda: model,
+                load_prompts=lambda specification: ["prompt"] * 10,
+            ),
+        )
+
+        soma = make_soma(
+            {
+                "som_x": 2,
+                "som_y": 2,
+                "som_iterations": 50,
+                "som_lr": 0.1,
+                "som_sigma": 1.0,
+                "som_k": 2,
+            }
+        )
+        soma.init(ctx)
+
+        # One row per transformer layer (the embeddings row was dropped).
+        self.assertEqual(tuple(soma.residual_directions.shape), (n_layers, 2, hidden))
+
+
 class DirectionComputationTests(unittest.TestCase):
     def test_shapes_and_unit_norms(self) -> None:
         good_means = torch.randn(5, 8)  # (n_layers, hidden_dim)
@@ -291,6 +336,13 @@ class LoraRankTests(unittest.TestCase):
             row_normalization=RowNormalization.NONE, full_normalization_lora_rank=32
         )
         self.assertEqual(soma.lora_rank, 4)
+
+    def test_rank_equal_to_default_treated_as_unset(self) -> None:
+        # A rank equal to the built-in default is treated as unset, so the
+        # som_k floor still applies. This proxy for "user-set" is what
+        # survives the settings serialization round-trip (see lora_rank).
+        soma = make_soma(som_k=6, full_normalization_lora_rank=4)
+        self.assertEqual(soma.lora_rank, 6)
 
 
 class ParametersTests(unittest.TestCase):
