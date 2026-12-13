@@ -295,14 +295,47 @@ def _norm_semantics_ok(
         actual = actual[0]
     if not isinstance(actual, Tensor) or actual.shape != probe_input.shape:
         return False
+    # The norm's parameters cane placed on a different device
+    # than the probe input; align before the arithmetic.
+    actual = actual.float().to(probe_input.device)
 
     expected = probe_input.float()
     expected = expected * torch.rsqrt(
         expected.pow(2).mean(-1, keepdim=True) + float(epsilon)
     )
     if gamma is not None:
-        expected = expected * gamma.float()
-    return bool(torch.allclose(actual.float(), expected, rtol=2e-2, atol=2e-2))
+        expected = expected * gamma.float().to(probe_input.device)
+    return bool(torch.allclose(actual, expected, rtol=2e-2, atol=2e-2))
+
+
+def _residual_closure(
+    stream_in: Tensor,
+    contributions: list[Tensor],
+    scalar: float,
+    layer_out: Tensor,
+    compute_dtype: torch.dtype,
+) -> bool:
+    """
+    The residual closure of a layer: its output must be exactly reproducible,
+    bit for bit, from the stream input, the sublayer contributions (in stream
+    order) and the layer scalar.
+
+    The replay mirrors the model's own arithmetic, each add and the scalar
+    multiply performed in, and rounded to, the stored dtype (the native
+    candidate), or carried in FP32 and rounded back after each operation (the
+    upcast candidate). A layer is accounted for when either candidate
+    reproduces its output exactly: an unaccounted path changes the bits, and
+    a path that does not is absent at the model's own precision.
+    """
+    observed = layer_out.to(compute_dtype)
+    for carry in (compute_dtype, torch.float32):
+        replayed = stream_in.to(carry)
+        for contribution in contributions:
+            replayed = (replayed + contribution.to(carry)).to(compute_dtype)
+        replayed = (replayed * scalar).to(compute_dtype)
+        if torch.equal(replayed, observed):
+            return True
+    return False
 
 
 @torch.no_grad()
@@ -673,8 +706,8 @@ class Sparbliteration(Modifier[Parameters]):
             1 for state in self._modules.values() if state.boundary is not None
         )
         print(
-            f"* [bold]{n_norm}[/] modules with a confirmed post-module norm "
-            f"(RMSNorm-aware attribution), [bold]{len(self._modules) - n_norm}[/] identity"
+            f"* [bold]{n_norm}[/] modules with a confirmed post-module "
+            f"RMSNorm-aware attribution, [bold]{len(self._modules) - n_norm}[/] identity"
         )
 
         print()
@@ -804,7 +837,9 @@ class Sparbliteration(Modifier[Parameters]):
                 tensor = args[0]
                 if tensor.ndim == 3:
                     layer_shape[layer_index] = (tensor.shape[0], tensor.shape[1])
-                captures[key] = last_tokens(tensor, layer_index).detach().clone()
+                captures[key] = (
+                    last_tokens(tensor, layer_index).detach().clone().cpu().float()
+                )
 
             return hook
 
@@ -815,7 +850,9 @@ class Sparbliteration(Modifier[Parameters]):
                 if isinstance(output, (tuple, list)):
                     output = output[0]
                 # The last token of each prompt of the probe sequence.
-                captures[key] = last_tokens(output, layer_index).detach().clone()
+                captures[key] = (
+                    last_tokens(output, layer_index).detach().clone().cpu().float()
+                )
 
             return hook
 
@@ -962,33 +999,9 @@ class Sparbliteration(Modifier[Parameters]):
             layer_out = captures.get(f"L{layer_index}:out")
             if layer_in is None or layer_out is None:
                 continue
-            delta = layer_out.float() - layer_in.float()
-            accounted = torch.zeros_like(delta)
-            fired = False
-            for producer in layer_producers[layer_index]:
-                child_out = captures.get(f"C{layer_index}:{id(producer)}")
-                if child_out is None:
-                    continue
-                fired = True
-                contribution = child_out.float()
-                for candidate in candidates:
-                    if id(candidate) not in matched_norms:
-                        continue
-                    norm_in = captures.get(f"N{layer_index}:{id(candidate)}:in")
-                    if norm_in is not None and torch.equal(norm_in, child_out):
-                        contribution = captures[
-                            f"N{layer_index}:{id(candidate)}:out"
-                        ].float()
-                        break
-                accounted += contribution
-            if not fired or not bool(
-                torch.allclose(accounted, delta, rtol=1e-2, atol=1e-2)
-            ):
-                continue  # An unaccounted path: identity for this layer.
 
-            # A unit layer scalar (e.g. Gemma4's layer_scalar) scales the
-            # layer's output, hence the module's contribution to the residual
-            # stream.
+            # A layer scalar (e.g. Gemma4's layer_scalar buffer) multiplies
+            # the layer's complete output: out = s·(input + contributions).
             layer_scalar = 1.0
             for name, value in [
                 *layer.named_parameters(recurse=False),
@@ -1001,6 +1014,27 @@ class Sparbliteration(Modifier[Parameters]):
                 ):
                     layer_scalar = float(value.float())
                     break
+
+            # The sublayer contributions in stream order, each through its
+            # confirmed normalizer where there is one.
+            contributions: list[Tensor] = []
+            for producer in layer_producers[layer_index]:
+                child_out = captures.get(f"C{layer_index}:{id(producer)}")
+                if child_out is None:
+                    continue
+                contribution = child_out
+                for candidate in candidates:
+                    if id(candidate) not in matched_norms:
+                        continue
+                    norm_in = captures.get(f"N{layer_index}:{id(candidate)}:in")
+                    if norm_in is not None and torch.equal(norm_in, child_out):
+                        contribution = captures[f"N{layer_index}:{id(candidate)}:out"]
+                        break
+                contributions.append(contribution)
+            if not contributions or not _residual_closure(
+                layer_in, contributions, layer_scalar, layer_out, probe_dtype
+            ):
+                continue  # An unaccounted path: identity for this layer.
 
             for state_id, candidate in matched.items():
                 # Valid: candidate passed the structural signature check
