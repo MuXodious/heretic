@@ -149,7 +149,7 @@ Heretic combines a pluggable modifier (interface in
 powered by [Optuna](https://optuna.org/). The optimizer finds a set of parameters that,
 when passed to the modifier, minimize or maximize a set of configurable scores on the resulting model ([see above](#controlling-what-heretic-does-using-scorer-plugins)).
 
-Heretic ships with three modifiers:
+Heretic ships with four modifiers:
 
 * **Arbitrary-Rank Ablation (ARA)**[^4]: This is the default modifier, and was
   specifically developed for use in Heretic. You can find an overview of how ARA
@@ -168,6 +168,17 @@ Heretic ships with three modifiers:
   centroids. It supports the same projected-abliteration and MPOA options as
   abliteration. See the precise implementation in [`soma.py`](/src/heretic/modifiers/soma.py).
 
+* **Sparse Column Abliteration (SCA)**[^10]: Sparbliteration is a method that
+  removes refusals by editing only a small, attributed set of weight columns
+  rather than whole matrices. The refusal direction is measured per module at
+  16 anchor depths; columns are attributed by contrastive contribution and
+  ranked by refusal contribution per unit of good-prompt effect; the support
+  is selected greedily under a shared column budget and a cumulative bound on
+  the good prompts. Where the architecture routes a module's output through
+  a post-module normalization before the residual stream, the attribution
+  passes through that normalization's Jacobian. See the precise
+  implementation in [`sparbliteration.py`](/src/heretic/modifiers/sparbliteration.py).
+
 [^4]: *Weidmann 2026.* A preprint explaining the technique will be available soon.
 [^5]: *[Arditi et al. 2024](https://arxiv.org/abs/2406.11717)*
 [^6]: *[Lai 2025 (1)](https://huggingface.co/blog/grimjim/projected-abliteration)*
@@ -176,6 +187,8 @@ Heretic ships with three modifiers:
       original Heretic implementation by [kabachuha](https://github.com/p-e-w/heretic/pull/196).
 [^9]: Self-Organizing Maps are a class of unsupervised neural networks that map
       high-dimensional data onto a low-dimensional grid while preserving its topology.
+[^10]: *[Russinovich 2026, "Sparbliteration: Compute-Efficient Refusal Removal Through Sparse Column Editing"](https://arxiv.org/abs/2612.10050)*;
+      original implementation by [Microsoft](https://github.com/microsoft/Sparbliterate).
 
 You can use the `modifiers` setting to switch between modifier implementations.
 Despite the name of the setting using a plural form, Heretic currently allows

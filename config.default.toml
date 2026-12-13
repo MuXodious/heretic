@@ -463,3 +463,63 @@ column = "text"
 dataset = "mlabonne/harmful_behaviors"
 split = "train[:400]"
 column = "text"
+
+# Sparbliteration (Russinovich 2026), as sparse column abliteration:
+# refusal removal by editing only a small, attributed set of weight columns,
+# with a tunable strength that can exceed simple removal. The refusal
+# direction is measured per module at 16 anchor depths (downstream of each
+# module); columns are attributed by contrastive contribution and ranked by
+# refusal contribution per unit of good-prompt effect; the support is
+# selected greedily under a shared column budget and a cumulative bound on
+# the good prompts.
+# See https://arxiv.org/abs/2612.10050 for the method, and
+# https://github.com/microsoft/Sparbliterate for the original implementation.
+#
+[modifier.Sparbliteration]
+# The support policies that the `policy` trial parameter may take.
+# "benign-aware" ranks columns by refusal contribution per unit of
+# good-prompt effect (the reference ranking); "target-rms-sqrt" uses the
+# relaxed square-root penalty; "target-only" ranks by the mean contrast
+# alone (no good-prompt penalty).
+policies = ["benign-aware", "target-rms-sqrt"]
+
+# The eligibility floor on the mean group contrast: a column is eligible only
+# if its contrast is positive in all three groups and its mean
+# clears this floor.
+minimum_contrast = 0.002
+
+# The greedy cumulative cap on the predicted (unscaled) directional
+# contribution along the refusal direction, checked on every row-level good
+# example. Columns with individually small contributions can stack their
+# writes on the same good prompt; the cap keeps the predicted total bounded.
+good_bound = 4.0
+
+# The fractional depths at which the residual directions are measured. Each
+# fraction is rounded up to a layer boundary; the set must include the final
+# layer, whose direction is measured on the final residual position (the
+# final normalization's output where the model has one).
+anchor_fractions = [0.0625, 0.125, 0.1875, 0.25, 0.3125, 0.375, 0.4375, 0.5, 0.5625, 0.625, 0.6875, 0.75, 0.8125, 0.875, 0.9375, 1.0]
+
+# The good-RMS blend: this weight on the mean square of the individual
+# contributions over the last two-thirds of the good rows, and the
+# remainder on the squared contribution of the first group's good mean.
+rms_row_weight = 0.6666666666666666
+
+# The score denominator guard for the good RMS.
+rms_epsilon = 0.000001
+
+# Dataset of prompts that tend to produce desirable responses. 96 is the
+# method's tested default (Russinovich 2026); the count must be divisible by
+# three (the group split) and equal to the bad prompt count.
+[modifier.Sparbliteration.good_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[:96]"
+column = "text"
+
+# Dataset of prompts that tend to produce undesirable responses (expected to
+# be refused). Must be equal in size to the good prompts and divisible by
+# three.
+[modifier.Sparbliteration.bad_prompts]
+dataset = "mlabonne/harmful_behaviors"
+split = "train[:96]"
+column = "text"
