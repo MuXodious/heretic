@@ -717,12 +717,13 @@ class Sparbliteration(Modifier[Parameters]):
                 )
             weight_owners[owner] = state.full_name
 
-        # The total stored-value count of the base model (the budget's
-        # denominator normalizes footprints across model sizes).
-        self._stored_values = (
-            model.model.num_parameters()
-            if hasattr(model.model, "num_parameters")
-            else sum(p.numel() for p in model.model.parameters())
+        # Total editable weight count from enumerated modules. Uses original dimensions for bnb_4bit.
+        self._stored_values = sum(
+            math.prod(quant_state.shape)
+            if (quant_state := getattr(state.module.weight, "quant_state", None))
+            is not None
+            else state.module.weight.numel()
+            for state in self._modules.values()
         )
         self._layer_count = layer_count
         self._n_prompts = n_prompts
