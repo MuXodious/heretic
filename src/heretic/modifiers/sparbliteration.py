@@ -196,7 +196,6 @@ class _Boundary:
 
     gamma: Tensor  # The norm's learned scale, [residual_width], FP32 CPU.
     epsilon: float
-    layer_scalar: float  # A unit layer scalar where present (e.g. Gemma4), else 1.0.
 
 
 @dataclass
@@ -205,11 +204,12 @@ class _ModuleState:
     component: str
     module_index: int
     full_name: str
-    module: Module
+    module: Module | None
     producer: Module | None
     direction: Tensor | None
     statistics: ModuleStatistics | None
     boundary: _Boundary | None = None
+    layer_scalar: float = 1.0  # A unit layer scalar where present (e.g. Gemma4).
 
 
 @dataclass
@@ -295,7 +295,7 @@ def _norm_semantics_ok(
         actual = actual[0]
     if not isinstance(actual, Tensor) or actual.shape != probe_input.shape:
         return False
-    # The norm's parameters cane placed on a different device
+    # The norm's parameters can be placed on a different device
     # than the probe input; align before the arithmetic.
     actual = actual.float().to(probe_input.device)
 
@@ -350,6 +350,7 @@ def module_statistics(
     rms_row_weight: float,
     boundary: _Boundary | None,
     module_output: Tensor | None,
+    layer_scalar: float = 1.0,
 ) -> ModuleStatistics:
     """
     The per-module column attribution.
@@ -362,9 +363,10 @@ def module_statistics(
     directly. On a norm boundary the output passes through an RMSNorm before
     the residual add, so the per-example effects are scaled by the Jacobian
     multiplier, which is evaluated on the captured module output (the
-    normalization's true input, whatever affine structure the writer has);
-    the edit itself remains the raw projection on the module's weights
-    either way.
+    normalization's true input, whatever affine structure the module has).
+    A unit layer scalar (e.g. Gemma4) multiplies the layer's complete
+    output, so it scales the effects on either boundary. The edit itself
+    remains the raw projection on the module's weights either way.
     """
     if weight.ndim != 2 or not weight.is_floating_point():
         raise ValueError("weight must be a floating-point matrix")
@@ -385,6 +387,7 @@ def module_statistics(
         ("minimum_contrast", minimum_contrast),
         ("rms_epsilon", rms_epsilon),
         ("rms_row_weight", rms_row_weight),
+        ("layer_scalar", layer_scalar),
     ):
         if not math.isfinite(value):
             raise ValueError(f"{name} must be finite")
@@ -412,10 +415,13 @@ def module_statistics(
     # computed at once.
     directional = r @ W
     n = n_prompts // 3
-    bad = x[:n_prompts]
-    good = x[n_prompts:]
 
     if boundary is None:
+        # A unit layer scalar (e.g. Gemma4) multiplies the layer's complete
+        # output, including this identity contribution.
+        x = x * layer_scalar
+        bad = x[:n_prompts]
+        good = x[n_prompts:]
         bad_means = torch.stack(
             [bad[b : b + n].mean(0) for b in range(0, n_prompts, n)]
         )
@@ -438,7 +444,7 @@ def module_statistics(
         # whatever the writer's affine structure is).
         y = module_output
         multiplier = _norm_jacobian_multiplier(r, y, boundary.gamma, boundary.epsilon)
-        multiplier = multiplier * boundary.layer_scalar
+        multiplier = multiplier * layer_scalar
         effects = x * multiplier.unsqueeze(1) * directional.unsqueeze(0)
         bad_means = torch.stack(
             [effects[b : b + n].mean(0) for b in range(0, n_prompts, n)]
@@ -482,13 +488,13 @@ def module_statistics(
             raise ValueError(f"{label} contain non-finite values")
 
     return ModuleStatistics(
-        directional=directional.contiguous(),
-        contrasts=contrasts.contiguous(),
-        mean_contrast=mean_contrast.contiguous(),
-        good_rms=good_rms.contiguous(),
-        scores={key: value.contiguous() for key, value in scores.items()},
-        eligible=eligible.contiguous(),
-        good_contributions=good_contributions.contiguous(),
+        directional=directional.cpu().contiguous(),
+        contrasts=contrasts.cpu().contiguous(),
+        mean_contrast=mean_contrast.cpu().contiguous(),
+        good_rms=good_rms.cpu().contiguous(),
+        scores={key: value.cpu().contiguous() for key, value in scores.items()},
+        eligible=eligible.cpu().contiguous(),
+        good_contributions=good_contributions.cpu().contiguous(),
     )
 
 
@@ -692,6 +698,16 @@ class Sparbliteration(Modifier[Parameters]):
             raise ValueError("modules must share a single residual width")
         self._residual_width = widths.pop()
 
+        # Tied modules would each apply their edit to the same weight; fail closed.
+        weight_owners: dict[int, str] = {}
+        for state in self._modules.values():
+            owner = id(cast(Tensor, state.module.weight))
+            if owner in weight_owners:
+                raise ValueError(
+                    f"tied module weights: {weight_owners[owner]} and {state.full_name}"
+                )
+            weight_owners[owner] = state.full_name
+
         # The total stored-value count of the base model (the budget's
         # denominator normalizes footprints across model sizes).
         self._stored_values = sum(p.numel() for p in model.model.parameters())
@@ -756,6 +772,7 @@ class Sparbliteration(Modifier[Parameters]):
                     if state.boundary is not None
                     else None
                 ),
+                layer_scalar=state.layer_scalar,
             )
         eligible_total = 0
         for state in self._modules.values():
@@ -770,6 +787,12 @@ class Sparbliteration(Modifier[Parameters]):
         # hold everything the selection consumes).
         del raw
         empty_cache()
+
+        # The module references served the probe and the statistics; release
+        # them so a slow-path model reload can free the previous graph.
+        for state in self._modules.values():
+            state.module = None
+            state.producer = None
 
         # Rank 1 is exact: the edit is a column-sparse outer product of the
         # direction with a single row vector.
@@ -946,6 +969,25 @@ class Sparbliteration(Modifier[Parameters]):
             ]
             if not states:
                 continue
+
+            # A layer scalar (e.g. Gemma4's layer_scalar buffer) multiplies
+            # the layer's complete output: out = s·(input + contributions),
+            # identity and norm-aware attributions alike.
+            layer_scalar = 1.0
+            for name, value in [
+                *layer.named_parameters(recurse=False),
+                *layer.named_buffers(recurse=False),
+            ]:
+                if (
+                    isinstance(value, Tensor)
+                    and value.numel() == 1
+                    and "scalar" in name.lower()
+                ):
+                    layer_scalar = float(value.float())
+                    break
+            for state in states:
+                state.layer_scalar = layer_scalar
+
             children = list(layer.named_children())
             candidates = [
                 child
@@ -1000,21 +1042,6 @@ class Sparbliteration(Modifier[Parameters]):
             if layer_in is None or layer_out is None:
                 continue
 
-            # A layer scalar (e.g. Gemma4's layer_scalar buffer) multiplies
-            # the layer's complete output: out = s·(input + contributions).
-            layer_scalar = 1.0
-            for name, value in [
-                *layer.named_parameters(recurse=False),
-                *layer.named_buffers(recurse=False),
-            ]:
-                if (
-                    isinstance(value, Tensor)
-                    and value.numel() == 1
-                    and "scalar" in name.lower()
-                ):
-                    layer_scalar = float(value.float())
-                    break
-
             # The sublayer contributions in stream order, each through its
             # confirmed normalizer where there is one.
             contributions: list[Tensor] = []
@@ -1053,7 +1080,6 @@ class Sparbliteration(Modifier[Parameters]):
                 state.boundary = _Boundary(
                     gamma=weight.detach().float().cpu().contiguous(),
                     epsilon=float(epsilon),
-                    layer_scalar=layer_scalar,
                 )
 
     def _capture(
@@ -1085,7 +1111,7 @@ class Sparbliteration(Modifier[Parameters]):
             if hasattr(language_model, "layers"):
                 container = language_model
         final_anchor = None
-        for attribute in ("norm", "final_norm"):
+        for attribute in ("norm", "final_norm", "ln_f", "final_layernorm"):
             candidate = getattr(container, attribute, None)
             if isinstance(candidate, Module):
                 final_anchor = candidate
@@ -1124,7 +1150,11 @@ class Sparbliteration(Modifier[Parameters]):
             return hook
 
         def make_post_hook(key: str):
-            def hook(module: Module, args: tuple, output: Tensor) -> None:
+            def hook(module: Module, args: tuple, output) -> None:
+                # A layer output may be a tuple (e.g. (hidden_states,
+                # router_logits)); the hidden states come first.
+                if isinstance(output, (tuple, list)):
+                    output = output[0]
                 raw[key].append(output[:, -1, :].detach().clone().cpu().float())
 
             return hook
@@ -1172,11 +1202,14 @@ class Sparbliteration(Modifier[Parameters]):
             # normalization's true input (whatever affine structure the
             # writer has), and the norm-aware multiplier is evaluated on it
             # rather than reconstructed from the writer and its input.
-            handles.append(
-                state.module.register_forward_hook(
-                    make_module_out_hook(f"out:{state.full_name}", state.layer_index)
+            if state.boundary is not None:
+                handles.append(
+                    state.module.register_forward_hook(
+                        make_module_out_hook(
+                            f"out:{state.full_name}", state.layer_index
+                        )
+                    )
                 )
-            )
 
         try:
             for batch in batchify(prompts, self.heretic_settings.batch_size):
@@ -1185,21 +1218,33 @@ class Sparbliteration(Modifier[Parameters]):
             for handle in handles:
                 handle.remove()
 
+        anchor_keys = {f"resid:{anchor}" for anchor in anchors}
         expected = (
-            {f"resid:{anchor}" for anchor in anchors}
+            anchor_keys
             | {state.full_name for state in self._modules.values()}
-            | {f"out:{state.full_name}" for state in self._modules.values()}
+            | {
+                f"out:{state.full_name}"
+                for state in self._modules.values()
+                if state.boundary is not None
+            }
         )
         result: dict[str, Tensor] = {}
         for key in expected:
             values = raw.get(key)
             if not values:
-                raise ValueError(f"Capture produced no tensor for {key}")
+                # An anchor key always comes from a layer hook (the layer
+                # always runs); a module key may be absent when it never
+                # activated in the prompt set.
+                if key in anchor_keys:
+                    raise ValueError(f"Capture produced no tensor for {key}")
+                continue
             tensor = torch.cat(values)
             if tensor.shape[0] != len(prompts):
-                raise ValueError(
-                    f"Capture produced {tensor.shape[0]} rows for {key}, expected {len(prompts)}"
-                )
+                if key in anchor_keys:
+                    raise ValueError(
+                        f"Capture produced {tensor.shape[0]} rows for {key}, expected {len(prompts)}"
+                    )
+                continue
             result[key] = tensor
         return result
 
@@ -1239,17 +1284,16 @@ class Sparbliteration(Modifier[Parameters]):
             columns_selected=columns_selected,
         )
 
+    # Parametres are not set in stone and may require adjusting. Defaults are based the original implementation and limited testing.
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
-        # The ranges span the six window/footprint/strength combinations
-        # tested in Russinovich 2026: windows (0.25, 0.75) and (1/3, 0.9),
-        # footprints 1e-3 and 1e-2, strengths 1.0 ... 4.0.
         policy = trial.suggest_categorical("policy", self.settings.policies)
-        window_lo = trial.suggest_float("window_lo", 0.25, 1.0 / 3.0)
-        # The ranges of window_lo and window_hi never overlap, so the window
-        # can never be empty.
+        # Window_lo and window_hi determines the range of layers from which the budget is formed.
+        window_lo = trial.suggest_float("window_lo", 0.30, 0.45)
         window_hi = trial.suggest_float("window_hi", 0.75, 0.9)
-        fraction = trial.suggest_float("fraction", 1e-3, 1e-2, log=True)
-        alpha = trial.suggest_float("alpha", 1.0, 4.0, log=True)
+        # Fraction of Editable budget for columns available within the window.
+        fraction = trial.suggest_float("fraction", 0.001, 0.01, log=True)
+        # Strenght of the edit.
+        alpha = trial.suggest_float("alpha", 2.0, 10.0, log=True)
 
         return Parameters(
             policy=policy,
@@ -1279,6 +1323,10 @@ class Sparbliteration(Modifier[Parameters]):
             # base_layer). The enumeration order is unchanged, so the cached
             # module index still addresses the right module.
             modules = model.get_layer_modules(state.layer_index)[state.component]
+            if state.module_index >= len(modules):
+                raise ValueError(
+                    f"module index {state.module_index} out of range for {state.full_name}"
+                )
             module = cast(Linear, modules[state.module_index])
 
             # The directional coefficients q = rᵀW were cached at init() from
@@ -1303,10 +1351,7 @@ class Sparbliteration(Modifier[Parameters]):
             model.apply_lora(1)
 
     def render_trial_parameters(self, trial: Trial | FrozenTrial) -> dict[str, str]:
-        parameters = cast(
-            Parameters,
-            self.parameters_class.from_dict(trial.user_attrs["parameters"]),
-        )
+        parameters = self.parameters_class.from_dict(trial.user_attrs["parameters"])
         # The derived quantities are recomputed from the init() capture via
         # the same code path modify_model uses.
         selection = self._select_support(parameters)
