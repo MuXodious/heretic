@@ -10,7 +10,7 @@
 import math
 from collections import defaultdict
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import asdict, dataclass
 from typing import Any, cast
 
@@ -50,7 +50,7 @@ class Parameters(Serializable):
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Serializable":
+    def from_dict(cls, data: dict[str, Any]) -> "Parameters":
         return Parameters(**data)
 
 
@@ -299,13 +299,16 @@ def _norm_semantics_ok(
     # than the probe input; align before the arithmetic.
     actual = actual.float().to(probe_input.device)
 
-    expected = probe_input.float()
-    expected = expected * torch.rsqrt(
-        expected.pow(2).mean(-1, keepdim=True) + float(epsilon)
+    expected = probe_input.float() * torch.rsqrt(
+        probe_input.float().pow(2).mean(-1, keepdim=True) + float(epsilon)
     )
-    if gamma is not None:
-        expected = expected * gamma.float().to(probe_input.device)
-    return bool(torch.allclose(actual, expected, rtol=2e-2, atol=2e-2))
+    if gamma is None:
+        return bool(torch.allclose(actual, expected, rtol=2e-2, atol=2e-2))
+    gamma_float = gamma.detach().float().to(probe_input.device)
+    return any(
+        bool(torch.allclose(actual, expected * scale, rtol=2e-2, atol=2e-2))
+        for scale in (gamma_float, 1.0 + gamma_float)
+    )
 
 
 def _residual_closure(
@@ -691,7 +694,13 @@ class Sparbliteration(Modifier[Parameters]):
         # All modules must share a single residual width (the budget's
         # denominator and the direction's dimension).
         widths = {
-            cast(Tensor, state.module.weight).shape[0]
+            int(
+                getattr(
+                    state.module,
+                    "out_features",
+                    cast(Tensor, state.module.weight).shape[0],
+                )
+            )
             for state in self._modules.values()
         }
         if len(widths) != 1:
@@ -710,7 +719,11 @@ class Sparbliteration(Modifier[Parameters]):
 
         # The total stored-value count of the base model (the budget's
         # denominator normalizes footprints across model sizes).
-        self._stored_values = sum(p.numel() for p in model.model.parameters())
+        self._stored_values = (
+            model.model.num_parameters()
+            if hasattr(model.model, "num_parameters")
+            else sum(p.numel() for p in model.model.parameters())
+        )
         self._layer_count = layer_count
         self._n_prompts = n_prompts
         self._anchors = anchors
@@ -747,17 +760,16 @@ class Sparbliteration(Modifier[Parameters]):
 
             weight = cast(Tensor, state.module.weight)
             quant_state = getattr(weight, "quant_state", None)
-            # CPU, where the directions and the captured inputs already are.
-            if quant_state is None:
-                W = weight.detach().float().cpu()
-            else:
-                # 4-bit quantization: dequantize for the FP32 math.
-                W = (
-                    BNB_F.dequantize_4bit(weight.data, quant_state)
-                    .detach()
-                    .float()
-                    .cpu()
-                )
+            if quant_state is not None:
+                # 4-bit quantization: dequantize on the weight's own device,
+                # then upcast on CPU to avoid an extra FP32 copy in VRAM.
+                with (
+                    torch.cuda.device(weight.device)
+                    if weight.is_cuda
+                    else nullcontext()
+                ):
+                    weight = BNB_F.dequantize_4bit(weight.data, quant_state)
+            W = weight.detach().cpu().float()
             state.statistics = module_statistics(
                 W,
                 state.direction,
@@ -814,24 +826,11 @@ class Sparbliteration(Modifier[Parameters]):
         hidden = self._residual_width
 
         # A fixed, non-degenerate, RNG-independent probe input for the
-        # normalizer's semantics check, in the model's compute dtype.
-        index = torch.arange(2 * hidden, dtype=torch.float32)
-        probe_input = torch.sin(index) + 1.5
-        probe_input = probe_input.reshape(2, hidden)
-        probe_device: Any = None
-        probe_dtype: Any = None
-        for layer in layers:
-            for parameter in layer.parameters():
-                probe_device = parameter.device
-                probe_dtype = parameter.dtype
-                break
-            if probe_device is not None and probe_dtype is not None:
-                break
-        if probe_device is None:
-            probe_device = torch.device("cpu")
-        if probe_dtype is None:
-            probe_dtype = torch.float32
-        probe_input = probe_input.to(device=probe_device, dtype=probe_dtype)
+        # normalizer's semantics check, cast to each layer's runtime compute
+        # dtype and each candidate norm's device during evaluation.
+        probe_base = (
+            torch.sin(torch.arange(2 * hidden, dtype=torch.float32)) + 1.5
+        ).reshape(2, hidden)
 
         probe_prompt = Prompt(
             system=self.heretic_settings.system_prompt,
@@ -847,6 +846,7 @@ class Sparbliteration(Modifier[Parameters]):
         # these counts to recover the last token of each prompt (the row-major
         # last position of each prompt is the last row of its segment).
         layer_shape: dict[int, tuple[int, int]] = {}
+        layer_dtype: dict[int, torch.dtype] = {}
 
         def last_tokens(tensor: Tensor, layer_index: int) -> Tensor:
             if tensor.ndim != 3:
@@ -854,10 +854,12 @@ class Sparbliteration(Modifier[Parameters]):
                 tensor = tensor.reshape(batch, seq, tensor.shape[-1])
             return tensor[:, -1, :]
 
-        def make_pre_hook(key: str, layer_index: int):
+        def make_pre_hook(key: str, layer_index: int, *, is_layer_in: bool = False):
             def hook(module: Module, args: tuple) -> None:
                 # The last token of each prompt of the probe sequence.
                 tensor = args[0]
+                if is_layer_in:
+                    layer_dtype[layer_index] = tensor.dtype
                 if tensor.ndim == 3:
                     layer_shape[layer_index] = (tensor.shape[0], tensor.shape[1])
                 captures[key] = (
@@ -908,7 +910,7 @@ class Sparbliteration(Modifier[Parameters]):
 
             handles.append(
                 layer.register_forward_pre_hook(
-                    make_pre_hook(f"L{layer_index}:in", layer_index)
+                    make_pre_hook(f"L{layer_index}:in", layer_index, is_layer_in=True)
                 )
             )
             handles.append(
@@ -999,7 +1001,9 @@ class Sparbliteration(Modifier[Parameters]):
                     and (hasattr(child, "eps") or hasattr(child, "variance_epsilon"))
                 )
             ]
-            if not candidates:
+
+            compute_dtype = layer_dtype.get(layer_index)
+            if not candidates or compute_dtype is None:
                 continue
 
             # (1) + (2) + (3): a module's boundary is confirmed by a normalizer
@@ -1025,7 +1029,11 @@ class Sparbliteration(Modifier[Parameters]):
                     norm_in = captures.get(f"N{layer_index}:{id(candidate)}:in")
                     if norm_in is None or not torch.equal(norm_in, module_out):
                         continue
-                    if not _norm_semantics_ok(candidate, probe_input):
+                    norm_input = probe_base.to(
+                        device=cast(Tensor, candidate.weight).device,
+                        dtype=compute_dtype,
+                    )
+                    if not _norm_semantics_ok(candidate, norm_input):
                         continue
                     matched[id(state)] = candidate
                     matched_norms.add(id(candidate))
@@ -1059,27 +1067,32 @@ class Sparbliteration(Modifier[Parameters]):
                         break
                 contributions.append(contribution)
             if not contributions or not _residual_closure(
-                layer_in, contributions, layer_scalar, layer_out, probe_dtype
+                layer_in, contributions, layer_scalar, layer_out, compute_dtype
             ):
                 continue  # An unaccounted path: identity for this layer.
 
             for state_id, candidate in matched.items():
                 # Valid: candidate passed the structural signature check
                 # (a 1-D [hidden] weight) above.
-                weight = cast(Tensor, candidate.weight)
-                epsilon = getattr(candidate, "eps", None)
-                if epsilon is None:
-                    epsilon = candidate.variance_epsilon
-                if (
-                    not isinstance(epsilon, (int, float))
-                    or not math.isfinite(epsilon)
-                    or epsilon <= 0
-                ):
-                    continue
+                weight = cast(Tensor, candidate.weight).detach().float().cpu()
+                epsilon = float(
+                    getattr(candidate, "eps", None)
+                    or getattr(candidate, "variance_epsilon", None)
+                )
+                norm_in = captures[f"N{layer_index}:{id(candidate)}:in"]
+                norm_out = captures[f"N{layer_index}:{id(candidate)}:out"]
+                base_out = norm_in * torch.rsqrt(
+                    norm_in.square().mean(-1, keepdim=True) + epsilon
+                )
+                use_centered = bool(
+                    (norm_out - base_out * (1.0 + weight)).abs().max()
+                    < (norm_out - base_out * weight).abs().max()
+                )
+                effective_gamma = (1.0 + weight) if use_centered else weight
                 state = next(s for s in states if id(s) == state_id)
                 state.boundary = _Boundary(
-                    gamma=weight.detach().float().cpu().contiguous(),
-                    epsilon=float(epsilon),
+                    gamma=effective_gamma.contiguous(),
+                    epsilon=epsilon,
                 )
 
     def _capture(
@@ -1284,15 +1297,16 @@ class Sparbliteration(Modifier[Parameters]):
             columns_selected=columns_selected,
         )
 
-    # Parametres are not set in stone and may require adjusting. Defaults are based the original implementation and limited testing.
+    # Parameters are not set in stone and may require adjusting. Defaults are based on
+    # the original implementation and limited testing.
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
         policy = trial.suggest_categorical("policy", self.settings.policies)
-        # Window_lo and window_hi determines the range of layers from which the budget is formed.
+        # Window_lo and window_hi determine the range of layers from which the budget is formed.
         window_lo = trial.suggest_float("window_lo", 0.30, 0.45)
         window_hi = trial.suggest_float("window_hi", 0.75, 0.9)
-        # Fraction of Editable budget for columns available within the window.
+        # Fraction of columns available within the window set to be edited.
         fraction = trial.suggest_float("fraction", 0.001, 0.01, log=True)
-        # Strenght of the edit.
+        # Strength of the edit.
         alpha = trial.suggest_float("alpha", 2.0, 10.0, log=True)
 
         return Parameters(
