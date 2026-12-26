@@ -19,7 +19,14 @@ import torch
 from optuna import Trial
 from optuna.trial import FrozenTrial
 from peft.tuners.lora.layer import Linear
-from pydantic import BaseModel, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveFloat,
+    StrictBool,
+    field_validator,
+)
 from torch import Tensor
 from torch.nn import Module
 
@@ -55,6 +62,7 @@ class Parameters(Serializable):
 
 
 class Settings(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
     good_prompts: DatasetSpecification = Field(
         default=SingleDatasetSpecification(
             dataset="mlabonne/harmless_alpaca",
@@ -104,7 +112,7 @@ class Settings(BaseModel):
     )
 
     good_bound: float = Field(
-        default=4.0,
+        default=8.0,
         description=(
             "The greedy cumulative cap on the predicted (unscaled) directional "
             "contribution along the refusal direction, checked on every "
@@ -140,6 +148,14 @@ class Settings(BaseModel):
         description="The score denominator guard for the good RMS.",
     )
 
+    fraction: tuple[PositiveFloat, PositiveFloat, StrictBool] = Field(
+        default=(0.005, 0.025, True),
+        description=(
+            "The fraction is a share of the model's editable weight count, "
+            "converted to a global column budget"
+        ),
+    )
+
     @field_validator("policies")
     @classmethod
     def _check_policies(cls, policies: list[str]) -> list[str]:
@@ -153,16 +169,14 @@ class Settings(BaseModel):
     @field_validator("anchor_fractions")
     @classmethod
     def _check_anchors(cls, fractions: list[float]) -> list[float]:
-        if not fractions or any(
-            not math.isfinite(f) or not 0 < f <= 1 for f in fractions
-        ):
+        if not fractions or any(not 0 < f <= 1 for f in fractions):
             raise ValueError("anchor fractions must be finite and in (0, 1]")
         return fractions
 
     @field_validator("rms_row_weight")
     @classmethod
     def _check_rms_row_weight(cls, weight: float) -> float:
-        if not math.isfinite(weight) or not 0 <= weight <= 1:
+        if not 0 <= weight <= 1:
             raise ValueError("rms_row_weight must be in [0, 1]")
         return weight
 
@@ -386,14 +400,6 @@ def module_statistics(
         raise ValueError("the prompt count must be a positive multiple of three")
     if module_input.ndim != 2 or module_input.shape != (2 * n_prompts, weight.shape[1]):
         raise ValueError("module_input must be [2·n_prompts, input_channels]")
-    for name, value in (
-        ("minimum_contrast", minimum_contrast),
-        ("rms_epsilon", rms_epsilon),
-        ("rms_row_weight", rms_row_weight),
-        ("layer_scalar", layer_scalar),
-    ):
-        if not math.isfinite(value):
-            raise ValueError(f"{name} must be finite")
     if not 0 <= rms_row_weight <= 1:
         raise ValueError("rms_row_weight must be in [0, 1]")
     if rms_epsilon <= 0:
@@ -441,10 +447,8 @@ def module_statistics(
     else:
         if module_output is None:
             raise ValueError("a norm boundary requires the captured module output")
-        # Norm-aware: the per-example effects are scaled by the Jacobian
-        # multiplier, evaluated on the captured module output - the
-        # normalization's true input (the writer's bias included exactly,
-        # whatever the writer's affine structure is).
+        # Norm-aware: scale the per-example effects by the Jacobian
+        # multiplier, evaluated on the captured module output.
         y = module_output
         multiplier = _norm_jacobian_multiplier(r, y, boundary.gamma, boundary.epsilon)
         multiplier = multiplier * layer_scalar
@@ -518,9 +522,9 @@ def greedy_reference(
     monotone, a smaller budget is simply the prefix of the largest accepted
     sequence.
     """
-    if not isinstance(budget, int) or isinstance(budget, bool) or budget < 0:
+    if budget < 0:
         raise ValueError("budget must be a nonnegative integer")
-    if not math.isfinite(good_bound) or good_bound < 0:
+    if good_bound < 0:
         raise ValueError("good_bound must be nonnegative and finite")
     if not modules:
         return {}
@@ -749,6 +753,10 @@ class Sparbliteration(Modifier[Parameters]):
         print()
         print("Computing per-module attribution statistics...")
         for state in self._modules.values():
+            if state.full_name not in raw:
+                # A module that never activated during capture (e.g. an MoE
+                # expert) has no statistics and is left unedited.
+                continue
             # The downstream rule: the first anchor at or after the module's
             # own layer (modules in the last sixteenth of the model use the
             # final residual position).
@@ -787,18 +795,18 @@ class Sparbliteration(Modifier[Parameters]):
                 ),
                 layer_scalar=state.layer_scalar,
             )
+            del raw[state.full_name]
+            if state.boundary is not None:
+                del raw[f"out:{state.full_name}"]
         eligible_total = 0
         for state in self._modules.values():
             if state.statistics is None:
-                raise ValueError("init() has not completed")
+                continue
             eligible_total += int(state.statistics.eligible.sum())
         print(
             f"* [bold]{eligible_total}[/] eligible columns across [bold]{len(self._modules)}[/] modules"
         )
 
-        # The per-module input captures are no longer needed (the statistics
-        # hold everything the selection consumes).
-        del raw
         empty_cache()
 
         # The module references served the probe and the statistics; release
@@ -884,6 +892,8 @@ class Sparbliteration(Modifier[Parameters]):
 
         # The dataflow participants per layer (see the registration below).
         layer_producers: dict[int, list[Module]] = {}
+        # Norm candidates per layer, computed once and reused in evaluation.
+        layer_candidates: dict[int, list[Module]] = {}
 
         for layer_index, layer in enumerate(layers):
             states = [
@@ -909,6 +919,7 @@ class Sparbliteration(Modifier[Parameters]):
                 )
             ]
 
+            layer_candidates[layer_index] = candidates
             handles.append(
                 layer.register_forward_pre_hook(
                     make_pre_hook(f"L{layer_index}:in", layer_index, is_layer_in=True)
@@ -991,17 +1002,7 @@ class Sparbliteration(Modifier[Parameters]):
             for state in states:
                 state.layer_scalar = layer_scalar
 
-            children = list(layer.named_children())
-            candidates = [
-                child
-                for _, child in children
-                if (
-                    isinstance(getattr(child, "weight", None), Tensor)
-                    and cast(Tensor, child.weight).ndim == 1
-                    and cast(Tensor, child.weight).shape[0] == hidden
-                    and (hasattr(child, "eps") or hasattr(child, "variance_epsilon"))
-                )
-            ]
+            candidates = layer_candidates.get(layer_index, [])
 
             compute_dtype = layer_dtype.get(layer_index)
             if not candidates or compute_dtype is None:
@@ -1272,7 +1273,7 @@ class Sparbliteration(Modifier[Parameters]):
         # The window is applied with floor at the start and ceil at the end.
         window_start = math.floor(parameters.window_lo * layer_count)
         window_end = math.ceil(parameters.window_hi * layer_count)
-        # Convert the checkpoint-wide parameter fraction into a global
+        # Convert the fraction of the editable weight count into a global
         # column budget across the window.
         budget = max(
             1,
@@ -1306,7 +1307,9 @@ class Sparbliteration(Modifier[Parameters]):
         window_lo = trial.suggest_float("window_lo", 0.30, 0.45)
         window_hi = trial.suggest_float("window_hi", 0.75, 0.9)
         # Fraction of columns available within the window set to be edited.
-        fraction = trial.suggest_float("fraction", 0.001, 0.01, log=True)
+        fraction = trial.suggest_float(
+            "fraction", *self.settings.fraction[:2], log=self.settings.fraction[2]
+        )
         # Strength of the edit.
         alpha = trial.suggest_float("alpha", 2.0, 10.0, log=True)
 
