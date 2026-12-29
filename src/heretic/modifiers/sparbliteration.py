@@ -8,9 +8,8 @@
 # https://github.com/microsoft/Sparbliterate for the original implementation.
 
 import math
-from collections import defaultdict
 from collections.abc import Mapping
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from typing import Any, cast
 
@@ -33,7 +32,7 @@ from torch.nn import Module
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.modifier import Context, Modifier, Serializable
 from heretic.system import empty_cache
-from heretic.utils import Prompt, batchify, format_dataset_specification, print
+from heretic.utils import Prompt, format_dataset_specification, print
 
 
 @dataclass
@@ -112,7 +111,7 @@ class Settings(BaseModel):
     )
 
     good_bound: float = Field(
-        default=8.0,
+        default=4.0,
         description=(
             "The greedy cumulative cap on the predicted (unscaled) directional "
             "contribution along the refusal direction, checked on every "
@@ -130,6 +129,17 @@ class Settings(BaseModel):
             "set must include the final layer, whose direction is measured on "
             "the final residual position (the final normalization's output "
             "where the model has one)."
+        ),
+    )
+
+    winsorization_quantile: float = Field(
+        default=1.0,
+        description=(
+            "The symmetric winsorization to apply to the per-prompt, per-layer residual vectors, "
+            "expressed as the quantile to clamp to (between 0 and 1). Disabled by default. "
+            'This can tame so-called "massive activations" that occur in some models. '
+            "Example: winsorization_quantile = 0.95 computes the 0.95-quantile of the absolute values "
+            "of the components, then clamps the magnitudes of all components to that quantile."
         ),
     )
 
@@ -657,7 +667,7 @@ class Sparbliteration(Modifier[Parameters]):
 
         # Enumerate the residual modules through the same chain the LoRA
         # wrapping uses, and resolve each module's full module name (the
-        # lexicographic tie-breaker and the capture key).
+        # lexicographic tie-breaker).
         module_id_to_full_name = {
             id(module): name for name, module in model.model.named_modules()
         }
@@ -748,20 +758,21 @@ class Sparbliteration(Modifier[Parameters]):
         print("Capturing residuals and module inputs...")
         # Stack bad prompts before good prompts; module_statistics
         # relies on this order for the 3-way group split.
-        raw = self._capture(model, [*bad_prompts, *good_prompts], anchors)
+        residuals, module_io = model.get_residuals_and_io_batched(
+            [*bad_prompts, *good_prompts],
+            winsorization_quantile=self.settings.winsorization_quantile,
+        )
 
         print()
         print("Computing per-module attribution statistics...")
         for state in self._modules.values():
-            if state.full_name not in raw:
-                # A module that never activated during capture (e.g. an MoE
-                # expert) has no statistics and is left unedited.
-                continue
+            io_map = module_io[state.layer_index][state.component]
+            module_input, module_output = io_map.pop(state.module_index)
             # The downstream rule: the first anchor at or after the module's
             # own layer (modules in the last sixteenth of the model use the
             # final residual position).
             anchor = min(a for a in anchors if a >= state.layer_index + 1)
-            resid = raw[f"resid:{anchor}"]
+            resid = residuals[:, anchor]
             state.direction = _unit_difference(
                 resid[:n_prompts].mean(0),
                 resid[n_prompts:].mean(0),
@@ -782,26 +793,21 @@ class Sparbliteration(Modifier[Parameters]):
             state.statistics = module_statistics(
                 W,
                 state.direction,
-                raw[state.full_name],
+                module_input.float(),
                 n_prompts,
                 minimum_contrast=self.settings.minimum_contrast,
                 rms_epsilon=self.settings.rms_epsilon,
                 rms_row_weight=self.settings.rms_row_weight,
                 boundary=state.boundary,
                 module_output=(
-                    raw[f"out:{state.full_name}"]
-                    if state.boundary is not None
-                    else None
+                    module_output.float() if state.boundary is not None else None
                 ),
                 layer_scalar=state.layer_scalar,
             )
-            del raw[state.full_name]
-            if state.boundary is not None:
-                del raw[f"out:{state.full_name}"]
         eligible_total = 0
         for state in self._modules.values():
             if state.statistics is None:
-                continue
+                raise ValueError("init() has not completed")
             eligible_total += int(state.statistics.eligible.sum())
         print(
             f"* [bold]{eligible_total}[/] eligible columns across [bold]{len(self._modules)}[/] modules"
@@ -1096,172 +1102,6 @@ class Sparbliteration(Modifier[Parameters]):
                     gamma=effective_gamma.contiguous(),
                     epsilon=epsilon,
                 )
-
-    def _capture(
-        self, model, prompts: list[Prompt], anchors: list[int]
-    ) -> dict[str, Tensor]:
-        """
-        One generate pass capturing, at the last prompt token: the residual
-        entering each anchor layer, the representation immediately before
-        the language-model head (the final anchor), and the input and output
-        of every residual module (the output is the normalization's true
-        input on a norm boundary).
-        """
-        layers = model.get_layers()
-        final_layer = len(layers)
-
-        # The final anchor observes the representation immediately before
-        # the language-model head (the reference: "the final normalization
-        # output"): the final normalization when the model has one (a
-        # sibling of the decoder layer list, as in all of the reference's
-        # supported layouts), or the last decoder layer's output when it
-        # does not - an architecture without a final normalization feeds
-        # the head the last layer's output directly, which is Heretic's
-        # own deepest residual row.
-        # Mirror the get_layers resolution (the language model first for
-        # multimodal layouts, then the text model itself).
-        container = model.model.model
-        with suppress(Exception):
-            language_model = container.language_model
-            if hasattr(language_model, "layers"):
-                container = language_model
-        final_anchor = None
-        for attribute in ("norm", "final_norm", "ln_f", "final_layernorm"):
-            candidate = getattr(container, attribute, None)
-            if isinstance(candidate, Module):
-                final_anchor = candidate
-                break
-        if final_anchor is None:
-            final_anchor = layers[-1]
-
-        raw: dict[str, list[Tensor]] = defaultdict(list)
-        handles = []
-        # The (batch, position) counts of each layer's input, captured before
-        # any module of the layer runs. A mixture-of-experts block flattens
-        # (batch, position, width) to (batch*position, width) before calling
-        # its expert linears; such flattened tensors are unflattened with
-        # these counts to recover the last token of each prompt (the row-major
-        # last position of each prompt is the last row of its segment).
-        layer_shape: dict[int, tuple[int, int]] = {}
-
-        def make_shape_hook(layer_index: int):
-            def hook(module: Module, args: tuple) -> None:
-                tensor = args[0]
-                layer_shape[layer_index] = (tensor.shape[0], tensor.shape[1])
-
-            return hook
-
-        def make_pre_hook(key: str, layer_index: int):
-            def hook(module: Module, args: tuple) -> None:
-                # The last token of each prompt, moved to CPU in FP32
-                # (decoupled from device assignments, which can change between
-                # model reloads in multi-GPU configurations).
-                tensor = args[0]
-                if tensor.ndim != 3:
-                    batch, seq = layer_shape[layer_index]
-                    tensor = tensor.reshape(batch, seq, tensor.shape[-1])
-                raw[key].append(tensor[:, -1, :].detach().clone().cpu().float())
-
-            return hook
-
-        def make_post_hook(key: str):
-            def hook(module: Module, args: tuple, output) -> None:
-                # A layer output may be a tuple (e.g. (hidden_states,
-                # router_logits)); the hidden states come first.
-                if isinstance(output, (tuple, list)):
-                    output = output[0]
-                raw[key].append(output[:, -1, :].detach().clone().cpu().float())
-
-            return hook
-
-        def make_module_out_hook(key: str, layer_index: int):
-            # A mixture-of-experts expert linear outputs the flattened
-            # (batch*position, width) - unflattened as in make_pre_hook.
-            def hook(module: Module, args: tuple, output: Tensor) -> None:
-                tensor = output
-                if tensor.ndim != 3:
-                    batch, seq = layer_shape[layer_index]
-                    tensor = tensor.reshape(batch, seq, tensor.shape[-1])
-                raw[key].append(tensor[:, -1, :].detach().clone().cpu().float())
-
-            return hook
-
-        # Register layer pre-hooks first so layer_shape is populated
-        # before any child module hook runs.
-        for layer_index in {state.layer_index for state in self._modules.values()}:
-            handles.append(
-                layers[layer_index].register_forward_pre_hook(
-                    make_shape_hook(layer_index)
-                )
-            )
-        for anchor in anchors:
-            if anchor == final_layer:
-                handles.append(
-                    final_anchor.register_forward_hook(
-                        make_post_hook(f"resid:{anchor}")
-                    )
-                )
-            else:
-                handles.append(
-                    layers[anchor].register_forward_pre_hook(
-                        make_pre_hook(f"resid:{anchor}", anchor)
-                    )
-                )
-        for state in self._modules.values():
-            handles.append(
-                state.module.register_forward_pre_hook(
-                    make_pre_hook(state.full_name, state.layer_index)
-                )
-            )
-            # The module's output: on a norm boundary it is the
-            # normalization's true input (whatever affine structure the
-            # writer has), and the norm-aware multiplier is evaluated on it
-            # rather than reconstructed from the writer and its input.
-            if state.boundary is not None:
-                handles.append(
-                    state.module.register_forward_hook(
-                        make_module_out_hook(
-                            f"out:{state.full_name}", state.layer_index
-                        )
-                    )
-                )
-
-        try:
-            for batch in batchify(prompts, self.heretic_settings.batch_size):
-                model.generate(batch, max_new_tokens=1, use_cache=False)
-        finally:
-            for handle in handles:
-                handle.remove()
-
-        anchor_keys = {f"resid:{anchor}" for anchor in anchors}
-        expected = (
-            anchor_keys
-            | {state.full_name for state in self._modules.values()}
-            | {
-                f"out:{state.full_name}"
-                for state in self._modules.values()
-                if state.boundary is not None
-            }
-        )
-        result: dict[str, Tensor] = {}
-        for key in expected:
-            values = raw.get(key)
-            if not values:
-                # An anchor key always comes from a layer hook (the layer
-                # always runs); a module key may be absent when it never
-                # activated in the prompt set.
-                if key in anchor_keys:
-                    raise ValueError(f"Capture produced no tensor for {key}")
-                continue
-            tensor = torch.cat(values)
-            if tensor.shape[0] != len(prompts):
-                if key in anchor_keys:
-                    raise ValueError(
-                        f"Capture produced {tensor.shape[0]} rows for {key}, expected {len(prompts)}"
-                    )
-                continue
-            result[key] = tensor
-        return result
 
     def _select_support(self, parameters: Parameters) -> SupportSelection:
         """

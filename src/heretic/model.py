@@ -929,6 +929,158 @@ class Model:
 
         return module_io
 
+    def get_residuals_and_io(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> tuple[Tensor, ModuleIO]:
+        # The list contains the input of each layer, followed by the input
+        # of the LM head. Unlike with output_hidden_states=True, only the
+        # hidden states at the end of each prompt are kept.
+        residuals: list[Tensor] = []
+        module_io: ModuleIO = [{} for _ in self.get_layers()]
+
+        # The (prompt, position) dimensions of the layer inputs.
+        batch_shape = torch.Size()
+
+        def residuals_hook(module: Module, inputs: tuple[Tensor, ...]) -> None:
+            nonlocal batch_shape
+            batch_shape = inputs[0].shape[:2]
+
+            hidden_states = inputs[0][:, -1]
+
+            # Models with Hyper-Connections have several residual streams.
+            # We use the mean of the streams.
+            if hidden_states.dim() == 3:
+                hidden_states = hidden_states.mean(dim=1)
+
+            residuals.append(hidden_states.detach().clone().cpu())
+
+        def get_io_hook(
+            layer_index: int,
+            component: str,
+            module_index: int,
+        ) -> Callable[[Module, tuple[Tensor, ...], Tensor], None]:
+            def hook(
+                module: Module,
+                inputs: tuple[Tensor, ...],
+                outputs: Tensor,
+            ) -> None:
+                # Layers are invoked in order during inference,
+                # so this should always hold.
+                assert len(residuals) == layer_index + 1
+
+                io_map = module_io[layer_index].setdefault(component, {})
+
+                # Each module should be invoked at most once per inference step.
+                assert module_index not in io_map
+
+                # Some MoE models (e.g. Qwen3.5 MoE) flatten the hidden states
+                # to shape (prompt * position, component) for shared experts.
+                input = inputs[0].reshape(*batch_shape, inputs[0].shape[-1])
+                output = outputs.reshape(*batch_shape, outputs.shape[-1])
+
+                io_map[module_index] = (
+                    input[:, -1, :].detach().clone().cpu(),
+                    output[:, -1, :].detach().clone().cpu(),
+                )
+
+            return hook
+
+        hook_handles: list[RemovableHandle] = []
+
+        for layer_index, layer in enumerate(self.get_layers()):
+            hook_handles.append(layer.register_forward_pre_hook(residuals_hook))
+
+            for component, modules in self.get_layer_modules(layer_index).items():
+                for module_index, module in enumerate(modules):
+                    hook_handles.append(
+                        module.register_forward_hook(
+                            get_io_hook(layer_index, component, module_index)
+                        )
+                    )
+
+        lm_head = self.model.get_output_embeddings()
+        hook_handles.append(lm_head.register_forward_pre_hook(residuals_hook))
+
+        self.generate(
+            prompts,
+            max_new_tokens=1,
+            use_cache=False,
+        )
+
+        for hook_handle in hook_handles:
+            hook_handle.remove()
+
+        hidden_states = _collapse_flattened_residual_streams(
+            cast(tuple[FloatTensor, ...], tuple(residuals)),
+            self.model.config,
+        )
+
+        # The returned residuals have shape (prompt, layer, component).
+        # Upcast the data type to avoid precision (bfloat16) or range (float16)
+        # problems during calculations involving residual vectors.
+        stacked_residuals = torch.stack(hidden_states, dim=1).to(torch.float32)
+
+        if 0 <= winsorization_quantile < 1:
+            # Apply symmetric winsorization to each layer of the per-prompt residuals.
+            abs_residuals = torch.abs(stacked_residuals)
+            # Get the (prompt, layer, 1) quantiles of the (prompt, layer, component) residuals.
+            thresholds = torch.quantile(
+                abs_residuals,
+                winsorization_quantile,
+                dim=2,
+                keepdim=True,
+            )
+            stacked_residuals = torch.clamp(stacked_residuals, -thresholds, thresholds)
+
+        return stacked_residuals, module_io
+
+    def get_residuals_and_io_batched(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> tuple[Tensor, ModuleIO]:
+        residuals = []
+        module_io_batches: list[ModuleIO] = []
+
+        for batch in batchify(prompts, self.settings.batch_size):
+            batch_residuals, batch_module_io = self.get_residuals_and_io(
+                batch,
+                winsorization_quantile=winsorization_quantile,
+            )
+            residuals.append(batch_residuals)
+            module_io_batches.append(batch_module_io)
+
+        module_io: ModuleIO = []
+
+        for layer_index in range(len(self.get_layers())):
+            module_io.append({})
+
+            for component, modules in self.get_layer_modules(layer_index).items():
+                io_maps = [
+                    module_io_batch[layer_index].get(component, {})
+                    for module_io_batch in module_io_batches
+                ]
+
+                for module_index in range(len(modules)):
+                    # Individual modules might not activate in every batch.
+                    inputs_outputs = [
+                        io_map.pop(module_index)
+                        for io_map in io_maps
+                        if module_index in io_map
+                    ]
+
+                    if inputs_outputs:
+                        inputs, outputs = zip(*inputs_outputs)
+                        io_map = module_io[layer_index].setdefault(component, {})
+                        io_map[module_index] = (
+                            torch.cat(inputs, dim=0),
+                            torch.cat(outputs, dim=0),
+                        )
+
+        return torch.cat(residuals, dim=0), module_io
+
     def get_logits(self, prompts: list[Prompt]) -> Tensor:
         # We only generate one token, and we return the raw logits over the vocabulary
         # at that token position, for each prompt.

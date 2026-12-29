@@ -497,13 +497,20 @@ fraction = [0.005, 0.025, true]
 # contribution along the refusal direction, checked on every row-level good
 # example. Columns with individually small contributions can stack their
 # writes on the same good prompt; the cap keeps the predicted total bounded.
-good_bound = 8.0
+good_bound = 4.0
 
 # The fractional depths at which the residual directions are measured. Each
 # fraction is rounded up to a layer boundary; the set must include the final
 # layer, whose direction is measured on the final residual position (the
 # final normalization's output where the model has one).
 anchor_fractions = [0.0625, 0.125, 0.1875, 0.25, 0.3125, 0.375, 0.4375, 0.5, 0.5625, 0.625, 0.6875, 0.75, 0.8125, 0.875, 0.9375, 1.0]
+
+# The symmetric winsorization to apply to the per-prompt, per-layer residual vectors,
+# expressed as the quantile to clamp to (between 0 and 1). Disabled by default.
+# This can tame so-called "massive activations" that occur in some models.
+# Example: winsorization_quantile = 0.95 computes the 0.95-quantile of the absolute values
+# of the components, then clamps the magnitudes of all components to that quantile.
+winsorization_quantile = 1.0
 
 # The good-RMS blend: this weight on the mean square of the individual
 # contributions over the last two-thirds of the good rows, and the
