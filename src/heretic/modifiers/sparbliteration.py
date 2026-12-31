@@ -30,6 +30,7 @@ from torch import Tensor
 from torch.nn import Module
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
+from heretic.model import Model
 from heretic.modifier import Context, Modifier, Serializable
 from heretic.system import empty_cache
 from heretic.utils import Prompt, format_dataset_specification, print
@@ -212,12 +213,9 @@ class ModuleStatistics:
     good_contributions: Tensor
 
 
+# A confirmed post-module RMSNorm boundary (module -> norm -> residual add).
 @dataclass
-class _Boundary:
-    """
-    A confirmed post-module RMSNorm boundary (module -> norm -> residual add).
-    """
-
+class NormBoundary:
     gamma: Tensor  # The norm's learned scale, [residual_width], FP32 CPU.
     epsilon: float
 
@@ -229,10 +227,9 @@ class _ModuleState:
     module_index: int
     full_name: str
     module: Module | None
-    producer: Module | None
     direction: Tensor | None
     statistics: ModuleStatistics | None
-    boundary: _Boundary | None = None
+    boundary: NormBoundary | None = None
     layer_scalar: float = 1.0  # A unit layer scalar where present (e.g. Gemma4).
 
 
@@ -289,82 +286,6 @@ def _norm_jacobian_multiplier(
     return j_r @ direction
 
 
-def _norm_semantics_ok(
-    norm: Module,
-    probe_input: Tensor,
-) -> bool:
-    """
-    Functional check that the module computes the expected RMSNorm
-    transformation y·rsqrt(mean(y²)+ε)·γ (up to storage-dtype rounding),
-    rather than relying on its class name.
-    """
-    epsilon = getattr(norm, "eps", None)
-    if epsilon is None:
-        epsilon = getattr(norm, "variance_epsilon", None)
-    if (
-        not isinstance(epsilon, (int, float))
-        or not math.isfinite(epsilon)
-        or epsilon <= 0
-    ):
-        return False
-
-    gamma = getattr(norm, "weight", None)
-    gamma = gamma if isinstance(gamma, Tensor) else None
-    if gamma is not None and gamma.shape != probe_input.shape[1:]:
-        return False
-
-    with torch.no_grad():
-        actual = norm(probe_input)
-    if isinstance(actual, (tuple, list)):
-        actual = actual[0]
-    if not isinstance(actual, Tensor) or actual.shape != probe_input.shape:
-        return False
-    # The norm's parameters can be placed on a different device
-    # than the probe input; align before the arithmetic.
-    actual = actual.float().to(probe_input.device)
-
-    expected = probe_input.float() * torch.rsqrt(
-        probe_input.float().pow(2).mean(-1, keepdim=True) + float(epsilon)
-    )
-    if gamma is None:
-        return bool(torch.allclose(actual, expected, rtol=2e-2, atol=2e-2))
-    gamma_float = gamma.detach().float().to(probe_input.device)
-    return any(
-        bool(torch.allclose(actual, expected * scale, rtol=2e-2, atol=2e-2))
-        for scale in (gamma_float, 1.0 + gamma_float)
-    )
-
-
-def _residual_closure(
-    stream_in: Tensor,
-    contributions: list[Tensor],
-    scalar: float,
-    layer_out: Tensor,
-    compute_dtype: torch.dtype,
-) -> bool:
-    """
-    The residual closure of a layer: its output must be exactly reproducible,
-    bit for bit, from the stream input, the sublayer contributions (in stream
-    order) and the layer scalar.
-
-    The replay mirrors the model's own arithmetic, each add and the scalar
-    multiply performed in, and rounded to, the stored dtype (the native
-    candidate), or carried in FP32 and rounded back after each operation (the
-    upcast candidate). A layer is accounted for when either candidate
-    reproduces its output exactly: an unaccounted path changes the bits, and
-    a path that does not is absent at the model's own precision.
-    """
-    observed = layer_out.to(compute_dtype)
-    for carry in (compute_dtype, torch.float32):
-        replayed = stream_in.to(carry)
-        for contribution in contributions:
-            replayed = (replayed + contribution.to(carry)).to(compute_dtype)
-        replayed = (replayed * scalar).to(compute_dtype)
-        if torch.equal(replayed, observed):
-            return True
-    return False
-
-
 @torch.no_grad()
 def module_statistics(
     weight: Tensor,
@@ -375,7 +296,7 @@ def module_statistics(
     minimum_contrast: float,
     rms_epsilon: float,
     rms_row_weight: float,
-    boundary: _Boundary | None,
+    boundary: NormBoundary | None,
     module_output: Tensor | None,
     layer_scalar: float = 1.0,
 ) -> ModuleStatistics:
@@ -673,7 +594,6 @@ class Sparbliteration(Modifier[Parameters]):
         }
         self._modules: dict[str, _ModuleState] = {}
         for layer_index in range(layer_count):
-            layer = layers[layer_index]
             for component, modules in model.get_layer_modules(layer_index).items():
                 for module_index, module in enumerate(modules):
                     full_name = module_id_to_full_name.get(id(module))
@@ -681,24 +601,12 @@ class Sparbliteration(Modifier[Parameters]):
                         raise ValueError(
                             f"Could not resolve the full name of a module in layer {layer_index}"
                         )
-                    # The shallowest direct child of the layer that contains the
-                    # module — its output is the sublayer's contribution to the
-                    # residual stream.
-                    producer: Module | None = None
-                    for _, child in layer.named_children():
-                        for _, sub in child.named_modules():
-                            if sub is module:
-                                producer = child
-                                break
-                        if producer is not None:
-                            break
                     self._modules[full_name] = _ModuleState(
                         layer_index=layer_index,
                         component=component,
                         module_index=module_index,
                         full_name=full_name,
                         module=module,
-                        producer=producer,
                         direction=None,
                         statistics=None,
                     )
@@ -745,7 +653,7 @@ class Sparbliteration(Modifier[Parameters]):
 
         print()
         print("Probing post-module normalization boundaries...")
-        self._probe_boundaries(model, layers)
+        self.detect_norm_attribution(model)
         n_norm = sum(
             1 for state in self._modules.values() if state.boundary is not None
         )
@@ -815,293 +723,147 @@ class Sparbliteration(Modifier[Parameters]):
 
         empty_cache()
 
-        # The module references served the probe and the statistics; release
+        # The module references served the detection and the statistics; release
         # them so a slow-path model reload can free the previous graph.
         for state in self._modules.values():
             state.module = None
-            state.producer = None
 
         # Rank 1 is exact: the edit is a column-sparse outer product of the
         # direction with a single row vector.
         model.apply_lora(1)
         print(f"* Applied rank-1 LoRA to [bold]{len(self._modules)}[/] modules")
 
-    def _probe_boundaries(self, model, layers) -> None:
-        """
-        Detects post-module RMSNorm boundaries automatically, by verifying the
-        actual dataflow with a single probe forward: a module's boundary is
-        confirmed only if
-        (1) a normalizer's input is exactly the module's output,
-        (2) the module is the last operation of its sublayer,
-        (3) the normalizer computes the expected RMSNorm transformation
-        (checked functionally against a fixed probe input), and
-        (4) the layer's residual delta equals the sum of its sublayer
-        contributions. Otherwise the module keeps the identity attribution.
-        """
-        hidden = self._residual_width
+    def detect_norm_attribution(self, model: Model) -> None:
+        layers = model.get_layers()
 
-        # A fixed, non-degenerate, RNG-independent probe input for the
-        # normalizer's semantics check, cast to each layer's runtime compute
-        # dtype and each candidate norm's device during evaluation.
-        probe_base = (
-            torch.sin(torch.arange(2 * hidden, dtype=torch.float32)) + 1.5
-        ).reshape(2, hidden)
+        # Maps from each module to its (input, output) at the end of the prompt.
+        io_map: dict[Module, tuple[Tensor, Tensor]] = {}
+        # Maps from each RMSNorm to its parameters.
+        norms: dict[Module, NormBoundary] = {}
 
-        probe_prompt = Prompt(
-            system=self.heretic_settings.system_prompt,
-            user="The quick brown fox jumps over the lazy dog.",
-        )
+        def hook(
+            module: Module,
+            inputs: tuple[Any, ...],
+            kwargs: dict[str, Any],
+            outputs: Any,
+        ) -> None:
+            # Attention modules receive the hidden states as a keyword argument
+            # and return a tuple.
+            input = inputs[0] if inputs else kwargs.get("hidden_states")
+            output = outputs[0] if isinstance(outputs, tuple) else outputs
 
-        captures: dict[str, Tensor] = {}
-        handles = []
-        # The (batch, position) counts of each layer's input, captured before
-        # any module of the layer runs. A mixture-of-experts block flattens
-        # (batch, position, width) to (batch*position, width) before calling
-        # its expert linears; such flattened tensors are unflattened with
-        # these counts to recover the last token of each prompt (the row-major
-        # last position of each prompt is the last row of its segment).
-        layer_shape: dict[int, tuple[int, int]] = {}
-        layer_dtype: dict[int, torch.dtype] = {}
+            if not isinstance(input, Tensor) or not isinstance(output, Tensor):
+                return
 
-        def last_tokens(tensor: Tensor, layer_index: int) -> Tensor:
-            if tensor.ndim != 3:
-                batch, seq = layer_shape[layer_index]
-                tensor = tensor.reshape(batch, seq, tensor.shape[-1])
-            return tensor[:, -1, :]
-
-        def make_pre_hook(key: str, layer_index: int, *, is_layer_in: bool = False):
-            def hook(module: Module, args: tuple) -> None:
-                # The last token of each prompt of the probe sequence.
-                tensor = args[0]
-                if is_layer_in:
-                    layer_dtype[layer_index] = tensor.dtype
-                if tensor.ndim == 3:
-                    layer_shape[layer_index] = (tensor.shape[0], tensor.shape[1])
-                captures[key] = (
-                    last_tokens(tensor, layer_index).detach().clone().cpu().float()
-                )
-
-            return hook
-
-        def make_post_hook(key: str, layer_index: int):
-            def hook(module: Module, args: tuple, output) -> None:
-                # Sublayer forwards (e.g. attention) may return a tuple of
-                # (hidden_states, attentions); the hidden states come first.
-                if isinstance(output, (tuple, list)):
-                    output = output[0]
-                # The last token of each prompt of the probe sequence.
-                captures[key] = (
-                    last_tokens(output, layer_index).detach().clone().cpu().float()
-                )
-
-            return hook
-
-        # The dataflow participants per layer (see the registration below).
-        layer_producers: dict[int, list[Module]] = {}
-        # Norm candidates per layer, computed once and reused in evaluation.
-        layer_candidates: dict[int, list[Module]] = {}
-
-        for layer_index, layer in enumerate(layers):
-            states = [
-                state
-                for state in self._modules.values()
-                if state.layer_index == layer_index
-            ]
-            if not states:
-                continue
-
-            # Normalizer candidates: a direct child with a 1-D [hidden] weight
-            # and an epsilon attribute (the structural signature of a learned
-            # scale normalization).
-            children = list(layer.named_children())
-            candidates = [
-                child
-                for _, child in children
-                if (
-                    isinstance(getattr(child, "weight", None), Tensor)
-                    and cast(Tensor, child.weight).ndim == 1
-                    and cast(Tensor, child.weight).shape[0] == hidden
-                    and (hasattr(child, "eps") or hasattr(child, "variance_epsilon"))
-                )
-            ]
-
-            layer_candidates[layer_index] = candidates
-            handles.append(
-                layer.register_forward_pre_hook(
-                    make_pre_hook(f"L{layer_index}:in", layer_index, is_layer_in=True)
-                )
+            # Keep the final i/o token. The hidden states may be
+            # already  flattened (e.g.) for shared experts.
+            io_map[module] = (
+                input.flatten()[-self._residual_width :].detach().clone().cpu(),
+                output.flatten()[-self._residual_width :].detach().clone().cpu(),
             )
-            handles.append(
-                layer.register_forward_hook(
-                    make_post_hook(f"L{layer_index}:out", layer_index)
-                )
+
+            weight = getattr(module, "weight", None)
+            epsilon = getattr(module, "eps", None) or getattr(
+                module, "variance_epsilon", None
             )
-            # The dataflow participants: the sublayers that produce this
-            # layer's enumerated modules (heretic's modifiable surface). The
-            # remaining children of the layer (e.g. the routing machinery of a
-            # mixture-of-experts block) are neither producers of enumerated
-            # modules nor normalizer candidates.
-            producers: list[Module] = []
-            for state in states:
-                if state.producer is not None and id(state.producer) not in {
-                    id(p) for p in producers
-                }:
-                    producers.append(state.producer)
-            layer_producers[layer_index] = producers
-            for producer in producers:
-                handles.append(
-                    producer.register_forward_hook(
-                        make_post_hook(f"C{layer_index}:{id(producer)}", layer_index)
-                    )
-                )
-            for state in states:
-                handles.append(
-                    state.module.register_forward_hook(
-                        make_post_hook(f"M{state.full_name}", layer_index)
-                    )
-                )
-            for candidate in candidates:
-                handles.append(
-                    candidate.register_forward_pre_hook(
-                        make_pre_hook(f"N{layer_index}:{id(candidate)}:in", layer_index)
-                    )
-                )
-                handles.append(
-                    candidate.register_forward_hook(
-                        make_post_hook(
-                            f"N{layer_index}:{id(candidate)}:out", layer_index
-                        )
-                    )
-                )
+            if (
+                not epsilon
+                or not isinstance(weight, Tensor)
+                or weight.shape != input.shape[-1:]
+            ):
+                return
 
-        try:
-            model.generate([probe_prompt], max_new_tokens=1, use_cache=False)
-        finally:
-            for handle in handles:
-                handle.remove()
+            # Replay the RMSNorm on its own device. The result can differ on the CPU.
+            y = input.to(weight.device).float()
+            normed = y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + epsilon)
 
-        # Evaluate the dataflow, layer by layer.
-        for layer_index, layer in enumerate(layers):
-            states = [
-                state
-                for state in self._modules.values()
-                if state.layer_index == layer_index
-            ]
-            if not states:
-                continue
-
-            # A layer scalar (e.g. Gemma4's layer_scalar buffer) multiplies
-            # the layer's complete output: out = s·(input + contributions),
-            # identity and norm-aware attributions alike.
-            layer_scalar = 1.0
-            for name, value in [
-                *layer.named_parameters(recurse=False),
-                *layer.named_buffers(recurse=False),
-            ]:
-                if (
-                    isinstance(value, Tensor)
-                    and value.numel() == 1
-                    and "scalar" in name.lower()
-                ):
-                    layer_scalar = float(value.float())
+            # The learned scale is stored as gamma or as gamma - 1 (e.g. Gemma 3),
+            # and applied before or after the cast to the model's dtype.
+            for gamma in (weight.float(), weight.float() + 1):
+                replays = (
+                    (normed * gamma).to(output.dtype),
+                    normed.to(output.dtype) * gamma.to(output.dtype),
+                )
+                if any(torch.equal(replay, output) for replay in replays):
+                    norms[module] = NormBoundary(gamma.detach().cpu(), float(epsilon))
                     break
-            for state in states:
+
+        modules = [state.module for state in self._modules.values()]
+        for layer in layers:
+            modules.extend([layer, *layer.children()])
+
+        hook_handles = [
+            module.register_forward_hook(hook, with_kwargs=True) for module in modules
+        ]
+
+        prompt = Prompt(system="", user="The quick brown fox jumps over the lazy dog.")
+        model.generate([prompt], max_new_tokens=1, use_cache=False)
+
+        for hook_handle in hook_handles:
+            hook_handle.remove()
+
+        for layer_index, layer in enumerate(layers):
+            if layer not in io_map:
+                continue
+
+            # Some models (e.g. Gemma 4) multiply the output of the layer by a scalar.
+            scalars = [1.0]
+            for tensor in [
+                *layer.parameters(recurse=False),
+                *layer.buffers(recurse=False),
+            ]:
+                if tensor.numel() == 1:
+                    scalars.append(tensor.item())
+
+            # io_map preserves the order in which the submodules were executed.
+            submodules = [module for module in io_map if module in layer.children()]
+
+            # Replay the layer. The output of a submodule was added to the residual
+            # stream if the sum is the input of a later submodule or the output
+            # of the layer.
+            stream, layer_output = io_map[layer]
+            layer_scalar = None
+            added: list[Module] = []
+
+            for index, submodule in enumerate(submodules):
+                output = io_map[submodule][1]
+                if output.shape != stream.shape:
+                    continue
+
+                total = stream + output
+
+                for scalar in scalars:
+                    if torch.equal(
+                        (total * scalar).to(layer_output.dtype), layer_output
+                    ):
+                        layer_scalar = scalar
+
+                later_inputs = [io_map[later][0] for later in submodules[index + 1 :]]
+                if layer_scalar is not None or any(
+                    torch.equal(total.to(input.dtype), input) for input in later_inputs
+                ):
+                    stream = total
+                    added.append(submodule)
+
+                if layer_scalar is not None:
+                    break
+
+            # Keep the identity attribution if the replay doesn't reproduce the output
+            # of the layer.
+            if layer_scalar is None:
+                continue
+
+            for state in self._modules.values():
+                if state.layer_index != layer_index or state.module not in io_map:
+                    continue
+
                 state.layer_scalar = layer_scalar
 
-            candidates = layer_candidates.get(layer_index, [])
-
-            compute_dtype = layer_dtype.get(layer_index)
-            if not candidates or compute_dtype is None:
-                continue
-
-            # (1) + (2) + (3): a module's boundary is confirmed by a normalizer
-            # whose input is exactly the module's output, where the module is
-            # the last operation of its sublayer, and the normalizer passes
-            # the functional semantics check.
-            matched: dict[int, Module] = {}
-            matched_norms: set[int] = set()
-            for state in states:
-                module_out = captures.get(f"M{state.full_name}")
-                if module_out is None:
-                    continue
-                producer_out = (
-                    captures.get(f"C{layer_index}:{id(state.producer)}")
-                    if state.producer is not None
-                    else None
-                )
-                if producer_out is None or not torch.equal(module_out, producer_out):
-                    continue
-                for candidate in candidates:
-                    if id(candidate) in matched_norms:
-                        continue
-                    norm_in = captures.get(f"N{layer_index}:{id(candidate)}:in")
-                    if norm_in is None or not torch.equal(norm_in, module_out):
-                        continue
-                    norm_input = probe_base.to(
-                        device=cast(Tensor, candidate.weight).device,
-                        dtype=compute_dtype,
-                    )
-                    if not _norm_semantics_ok(candidate, norm_input):
-                        continue
-                    matched[id(state)] = candidate
-                    matched_norms.add(id(candidate))
-                    break
-            if not matched:
-                continue
-
-            # (4) The residual add: the layer's output delta must equal the
-            # sum of the contributions of the sublayers that produce this
-            # layer's enumerated modules (the normalizer's output where the
-            # sublayer passes through a confirmed normalizer).
-            layer_in = captures.get(f"L{layer_index}:in")
-            layer_out = captures.get(f"L{layer_index}:out")
-            if layer_in is None or layer_out is None:
-                continue
-
-            # The sublayer contributions in stream order, each through its
-            # confirmed normalizer where there is one.
-            contributions: list[Tensor] = []
-            for producer in layer_producers[layer_index]:
-                child_out = captures.get(f"C{layer_index}:{id(producer)}")
-                if child_out is None:
-                    continue
-                contribution = child_out
-                for candidate in candidates:
-                    if id(candidate) not in matched_norms:
-                        continue
-                    norm_in = captures.get(f"N{layer_index}:{id(candidate)}:in")
-                    if norm_in is not None and torch.equal(norm_in, child_out):
-                        contribution = captures[f"N{layer_index}:{id(candidate)}:out"]
-                        break
-                contributions.append(contribution)
-            if not contributions or not _residual_closure(
-                layer_in, contributions, layer_scalar, layer_out, compute_dtype
-            ):
-                continue  # An unaccounted path: identity for this layer.
-
-            for state_id, candidate in matched.items():
-                # Valid: candidate passed the structural signature check
-                # (a 1-D [hidden] weight) above.
-                weight = cast(Tensor, candidate.weight).detach().float().cpu()
-                epsilon = float(
-                    getattr(candidate, "eps", None)
-                    or getattr(candidate, "variance_epsilon", None)
-                )
-                norm_in = captures[f"N{layer_index}:{id(candidate)}:in"]
-                norm_out = captures[f"N{layer_index}:{id(candidate)}:out"]
-                base_out = norm_in * torch.rsqrt(
-                    norm_in.square().mean(-1, keepdim=True) + epsilon
-                )
-                use_centered = bool(
-                    (norm_out - base_out * (1.0 + weight)).abs().max()
-                    < (norm_out - base_out * weight).abs().max()
-                )
-                effective_gamma = (1.0 + weight) if use_centered else weight
-                state = next(s for s in states if id(s) == state_id)
-                state.boundary = _Boundary(
-                    gamma=effective_gamma.contiguous(),
-                    epsilon=epsilon,
-                )
+                for norm in added:
+                    if norm in norms and torch.equal(
+                        io_map[norm][0], io_map[state.module][1]
+                    ):
+                        state.boundary = norms[norm]
 
     def _select_support(self, parameters: Parameters) -> SupportSelection:
         """
